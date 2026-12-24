@@ -30,6 +30,13 @@ abstract class AudioEngine {
     required int variationMode,
   });
 
+  void setSketch({
+    required int slotId,
+    required bool active,
+    required double gain,
+    required double pitchSemitones,
+  });
+
   void setMasterVolume(double volume);
   List<double> readWaveform(int maxSamples);
   List<AudioDeviceInfo> getOutputDevices();
@@ -72,6 +79,19 @@ typedef _TriggerDart = void Function(
   int variationMode,
 );
 
+typedef _SetSketchNative = Void Function(
+  Int32 slotId,
+  Int32 active,
+  Float gain,
+  Float pitchSemitones,
+);
+typedef _SetSketchDart = void Function(
+  int slotId,
+  int active,
+  double gain,
+  double pitchSemitones,
+);
+
 typedef _SetVolNative = Void Function(Float volume);
 typedef _SetVolDart = void Function(double volume);
 
@@ -105,6 +125,7 @@ class NativeAudioEngine implements AudioEngine {
   late final _LoadWavDart _ppLoadWav;
   late final _LoadPcmDart _ppLoadPcm;
   late final _TriggerDart _ppTrigger;
+  late final _SetSketchDart _ppSetSketch;
   late final _SetVolDart _ppSetVol;
   late final _GetWaveDart _ppGetWave;
   late final _GetDevCountDart _ppGetDevCount;
@@ -132,6 +153,8 @@ class NativeAudioEngine implements AudioEngine {
           lib.lookupFunction<_LoadPcmNative, _LoadPcmDart>('pp_audio_load_pcm');
       _ppTrigger =
           lib.lookupFunction<_TriggerNative, _TriggerDart>('pp_audio_trigger');
+      _ppSetSketch = lib.lookupFunction<_SetSketchNative, _SetSketchDart>(
+          'pp_audio_set_sketch');
       _ppSetVol = lib.lookupFunction<_SetVolNative, _SetVolDart>(
           'pp_audio_set_master_volume');
       _ppGetWave = lib.lookupFunction<_GetWaveNative, _GetWaveDart>(
@@ -211,6 +234,17 @@ class NativeAudioEngine implements AudioEngine {
   }) {
     if (!isNativeAvailable) return;
     _ppTrigger(slotId, gain, pitchSemitones, variationMode);
+  }
+
+  @override
+  void setSketch({
+    required int slotId,
+    required bool active,
+    required double gain,
+    required double pitchSemitones,
+  }) {
+    if (!isNativeAvailable) return;
+    _ppSetSketch(slotId, active ? 1 : 0, gain, pitchSemitones);
   }
 
   @override

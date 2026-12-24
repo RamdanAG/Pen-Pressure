@@ -1,5 +1,6 @@
 /// Categories of built-in and custom satisfying sounds.
 enum SoundCategory {
+  sketch('Sketch Pencil'),
   bubblePop('Bubble Pop'),
   waterDrop('Water Drop'),
   slimeSquishy('Slime / Squishy'),
@@ -35,6 +36,7 @@ class SoundItem {
     required this.path,
     required this.slotId,
     this.isCustom = false,
+    this.isContinuous = false,
   });
 
   final String id;
@@ -43,6 +45,7 @@ class SoundItem {
   final String path;
   final int slotId;
   final bool isCustom;
+  final bool isContinuous;
 
   Map<String, Object?> toMap() => {
         'id': id,
@@ -71,6 +74,14 @@ class SoundItem {
 
 /// Built-in sound library matching the PRD categories.
 const List<SoundItem> kBuiltInSounds = [
+  SoundItem(
+    id: 'sketch_pencil',
+    name: 'Sketch Pencil',
+    category: SoundCategory.sketch,
+    path: 'assets/sounds/sketch_pencil.wav',
+    slotId: 9,
+    isContinuous: true,
+  ),
   SoundItem(
     id: 'bubble_pop',
     name: 'Bubble Pop',
@@ -139,7 +150,7 @@ const List<SoundItem> kBuiltInSounds = [
 /// Persistent user configuration stored in SQLite.
 class PressureSettings {
   const PressureSettings({
-    this.selectedSoundId = 'bubble_pop',
+    this.selectedSoundId = 'sketch_pencil',
     this.masterVolume = 0.85,
     this.soundSensitivity = 0.70,
     this.minPressure = 0.05,

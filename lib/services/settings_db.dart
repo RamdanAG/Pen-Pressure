@@ -72,7 +72,7 @@ class SettingsDb {
     );
 
     return PressureSettings(
-      selectedSoundId: map['selected_sound_id'] ?? 'bubble_pop',
+      selectedSoundId: map['selected_sound_id'] ?? 'sketch_pencil',
       masterVolume: double.tryParse(map['master_volume'] ?? '') ?? 0.85,
       soundSensitivity: double.tryParse(map['sound_sensitivity'] ?? '') ?? 0.70,
       minPressure: double.tryParse(map['min_pressure'] ?? '') ?? 0.05,

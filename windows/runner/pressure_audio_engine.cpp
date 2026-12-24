@@ -24,7 +24,7 @@ constexpr int32_t kBlockFrames = 512;
 constexpr int32_t kNumBuffers = 4;
 constexpr int32_t kMaxSlots = 64;
 constexpr int32_t kMaxVoices = 16;
-constexpr int32_t kWaveformSize = 256;
+constexpr int32_t kWaveformSize = 256;  // Must be power of 2
 
 struct SoundBuffer {
   std::vector<float> samples;
@@ -42,6 +42,15 @@ struct Voice {
   float lp_state = 0.0f;
 };
 
+struct SketchVoice {
+  bool active = false;
+  int32_t slot_id = 0;
+  double cursor = 0.0;
+  double step = 1.0;
+  float current_gain = 0.0f;
+  float target_gain = 0.0f;
+};
+
 struct AudioState {
   std::mutex mutex;
   HWAVEOUT wave_out = nullptr;
@@ -53,12 +62,13 @@ struct AudioState {
 
   SoundBuffer slots[kMaxSlots];
   Voice voices[kMaxVoices];
+  SketchVoice sketch;
 
   std::vector<WAVEHDR> headers;
   std::vector<std::vector<int16_t>> buffers;
 
   float waveform[kWaveformSize] = {0.0f};
-  std::atomic<int32_t> waveform_write_idx{0};
+  std::atomic<uint32_t> waveform_write_idx{0};
 };
 
 AudioState g_state;
@@ -70,6 +80,28 @@ void RenderAudioBlock(int16_t* out_pcm, int32_t frames) {
   for (int32_t i = 0; i < frames; ++i) {
     float mix = 0.0f;
 
+    // 1. Continuous sketch / pencil voice with smooth gain ramping
+    SketchVoice& sk = g_state.sketch;
+    const float target = sk.active ? sk.target_gain : 0.0f;
+    sk.current_gain += 0.008f * (target - sk.current_gain);
+    if (sk.current_gain > 0.0005f) {
+      const SoundBuffer& buf = g_state.slots[sk.slot_id];
+      if (buf.loaded && !buf.samples.empty()) {
+        const size_t n = buf.samples.size();
+        const size_t idx0 = static_cast<size_t>(sk.cursor) % n;
+        const size_t idx1 = (idx0 + 1) % n;
+        const double frac = sk.cursor - std::floor(sk.cursor);
+        const float sample = static_cast<float>(
+            buf.samples[idx0] * (1.0 - frac) + buf.samples[idx1] * frac);
+        mix += sample * sk.current_gain;
+        sk.cursor += sk.step;
+        if (sk.cursor >= static_cast<double>(n)) {
+          sk.cursor = std::fmod(sk.cursor, static_cast<double>(n));
+        }
+      }
+    }
+
+    // 2. Polyphonic one-shot voices
     for (int32_t v = 0; v < kMaxVoices; ++v) {
       Voice& voice = g_state.voices[v];
       if (!voice.active) continue;
@@ -91,13 +123,10 @@ void RenderAudioBlock(int16_t* out_pcm, int32_t frames) {
       float sample = static_cast<float>(
           buf.samples[idx0] * (1.0 - frac) + buf.samples[idx1] * frac);
 
-      // Apply variation filter
       if (voice.variation == 1) {
-        // Soft / warm low-pass
         voice.lp_state += 0.18f * (sample - voice.lp_state);
         sample = voice.lp_state;
       } else if (voice.variation == 2) {
-        // Bright / punchy presence boost
         sample = std::tanh(sample * 1.35f);
       }
 
@@ -106,11 +135,10 @@ void RenderAudioBlock(int16_t* out_pcm, int32_t frames) {
     }
 
     mix *= master;
-    // Soft clipper to prevent harsh digital distortion
     mix = std::tanh(mix);
 
-    const int32_t widx =
-        g_state.waveform_write_idx.fetch_add(1) % kWaveformSize;
+    const uint32_t widx =
+        g_state.waveform_write_idx.fetch_add(1) & (kWaveformSize - 1);
     g_state.waveform[widx] = mix;
 
     const float clamped = std::clamp(mix, -1.0f, 1.0f);
@@ -121,7 +149,7 @@ void RenderAudioBlock(int16_t* out_pcm, int32_t frames) {
 void AudioThreadMain() {
   while (g_state.running.load()) {
     for (int32_t b = 0; b < kNumBuffers; ++b) {
-      if (!g_state.running.load()) break;
+      if (!g_state.running.load() || !g_state.wave_out) break;
       WAVEHDR& hdr = g_state.headers[b];
       if ((hdr.dwFlags & WHDR_DONE) || !(hdr.dwFlags & WHDR_INQUEUE)) {
         RenderAudioBlock(g_state.buffers[b].data(), kBlockFrames);
@@ -129,7 +157,7 @@ void AudioThreadMain() {
       }
     }
     if (g_state.wave_event) {
-      WaitForSingleObject(g_state.wave_event, 20);
+      WaitForSingleObject(g_state.wave_event, 15);
     } else {
       Sleep(5);
     }
@@ -245,6 +273,7 @@ PP_API int32_t pp_audio_load_wav(int32_t slot_id, const char* utf8_path) {
     return -4;
   }
 
+  uint16_t audio_format = 1;
   uint16_t channels = 1;
   uint32_t sample_rate = kSampleRate;
   uint16_t bits_per_sample = 16;
@@ -254,31 +283,46 @@ PP_API int32_t pp_audio_load_wav(int32_t slot_id, const char* utf8_path) {
     uint8_t chunk_hdr[8];
     if (fread(chunk_hdr, 1, 8, f) != 8) break;
     uint32_t chunk_size = *reinterpret_cast<uint32_t*>(chunk_hdr + 4);
+    const long pad = (chunk_size & 1) ? 1 : 0;
 
     if (std::memcmp(chunk_hdr, "fmt ", 4) == 0 && chunk_size >= 16) {
       std::vector<uint8_t> fmt(chunk_size);
       if (fread(fmt.data(), 1, chunk_size, f) != chunk_size) break;
+      if (pad) fseek(f, pad, SEEK_CUR);
+      audio_format = *reinterpret_cast<uint16_t*>(fmt.data());
       channels = *reinterpret_cast<uint16_t*>(fmt.data() + 2);
       sample_rate = *reinterpret_cast<uint32_t*>(fmt.data() + 4);
       bits_per_sample = *reinterpret_cast<uint16_t*>(fmt.data() + 14);
     } else if (std::memcmp(chunk_hdr, "data", 4) == 0 && chunk_size > 0) {
       std::vector<uint8_t> raw(chunk_size);
       if (fread(raw.data(), 1, chunk_size, f) != chunk_size) break;
-      if (bits_per_sample == 16 && channels >= 1) {
-        const size_t total_frames = chunk_size / (2 * channels);
-        pcm_out.resize(total_frames);
-        const int16_t* s16 = reinterpret_cast<const int16_t*>(raw.data());
-        for (size_t i = 0; i < total_frames; ++i) {
-          float sum = 0.0f;
-          for (uint16_t c = 0; c < channels; ++c) {
-            sum += static_cast<float>(s16[i * channels + c]) / 32768.0f;
+      if (channels >= 1) {
+        const uint32_t bytes_per_sample = bits_per_sample / 8;
+        if (bytes_per_sample > 0) {
+          const size_t total_frames = chunk_size / (bytes_per_sample * channels);
+          pcm_out.resize(total_frames);
+          for (size_t i = 0; i < total_frames; ++i) {
+            float sum = 0.0f;
+            for (uint16_t c = 0; c < channels; ++c) {
+              const size_t off = (i * channels + c) * bytes_per_sample;
+              if (audio_format == 1 && bits_per_sample == 16) {
+                const int16_t s = *reinterpret_cast<const int16_t*>(raw.data() + off);
+                sum += static_cast<float>(s) / 32768.0f;
+              } else if (audio_format == 1 && bits_per_sample == 24) {
+                int32_t s = (raw[off]) | (raw[off + 1] << 8) |
+                            (static_cast<int8_t>(raw[off + 2]) << 16);
+                sum += static_cast<float>(s) / 8388608.0f;
+              } else if (audio_format == 3 && bits_per_sample == 32) {
+                sum += *reinterpret_cast<const float*>(raw.data() + off);
+              }
+            }
+            pcm_out[i] = sum / static_cast<float>(channels);
           }
-          pcm_out[i] = sum / static_cast<float>(channels);
         }
       }
       break;
     } else {
-      fseek(f, static_cast<long>(chunk_size), SEEK_CUR);
+      fseek(f, static_cast<long>(chunk_size) + pad, SEEK_CUR);
     }
   }
   fclose(f);
@@ -323,6 +367,25 @@ PP_API void pp_audio_trigger(int32_t slot_id, float gain,
   voice.lp_state = 0.0f;
 }
 
+PP_API void pp_audio_set_sketch(int32_t slot_id, int32_t active, float gain,
+                                float pitch_semitones) {
+  if (slot_id < 0 || slot_id >= kMaxSlots) return;
+  std::lock_guard<std::mutex> lock(g_state.mutex);
+  if (!g_state.slots[slot_id].loaded) {
+    g_state.sketch.active = false;
+    return;
+  }
+  const double sr_ratio =
+      static_cast<double>(g_state.slots[slot_id].sample_rate) /
+      static_cast<double>(kSampleRate);
+  const double pitch_ratio = std::pow(2.0, pitch_semitones / 12.0);
+
+  g_state.sketch.slot_id = slot_id;
+  g_state.sketch.active = (active != 0);
+  g_state.sketch.target_gain = std::clamp(gain, 0.0f, 2.0f);
+  g_state.sketch.step = sr_ratio * pitch_ratio;
+}
+
 PP_API void pp_audio_set_master_volume(float volume) {
   g_state.master_volume.store(std::clamp(volume, 0.0f, 1.5f));
 }
@@ -330,9 +393,10 @@ PP_API void pp_audio_set_master_volume(float volume) {
 PP_API int32_t pp_audio_get_waveform(float* out_buffer, int32_t max_samples) {
   if (!out_buffer || max_samples <= 0) return 0;
   const int32_t count = std::min(max_samples, kWaveformSize);
-  const int32_t head = g_state.waveform_write_idx.load();
+  const uint32_t head = g_state.waveform_write_idx.load();
   for (int32_t i = 0; i < count; ++i) {
-    const int32_t idx = (head - count + i + kWaveformSize * 4) % kWaveformSize;
+    const uint32_t idx =
+        (head - static_cast<uint32_t>(count - i)) & (kWaveformSize - 1);
     out_buffer[i] = g_state.waveform[idx];
   }
   return count;

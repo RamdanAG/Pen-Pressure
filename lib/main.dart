@@ -9,10 +9,18 @@ import 'state/studio_controller.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  SettingsDb.ensureInitialized();
+  try {
+    SettingsDb.ensureInitialized();
+  } catch (e) {
+    debugPrint('SQLite FFI init warning: $e');
+  }
 
   final controller = StudioController();
-  await controller.initialize();
+  try {
+    await controller.initialize();
+  } catch (e) {
+    debugPrint('Controller init warning: $e');
+  }
 
   runApp(
     ChangeNotifierProvider<StudioController>.value(

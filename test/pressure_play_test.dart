@@ -13,6 +13,8 @@ import 'package:pressure_play/state/studio_controller.dart';
 
 class _FakeAudioEngine implements AudioEngine {
   int triggerCount = 0;
+  int sketchCallCount = 0;
+  bool lastSketchActive = false;
   int? lastSlotId;
   double? lastGain;
   double? lastPitch;
@@ -64,6 +66,20 @@ class _FakeAudioEngine implements AudioEngine {
     lastGain = gain;
     lastPitch = pitchSemitones;
     lastVariation = variationMode;
+  }
+
+  @override
+  void setSketch({
+    required int slotId,
+    required bool active,
+    required double gain,
+    required double pitchSemitones,
+  }) {
+    sketchCallCount++;
+    lastSketchActive = active;
+    lastSlotId = slotId;
+    lastGain = gain;
+    lastPitch = pitchSemitones;
   }
 }
 
@@ -162,10 +178,10 @@ void main() {
       await tester.pump();
 
       expect(find.text('Every Touch Creates a Sound'), findsOneWidget);
-      expect(find.text('Bubble Pop'), findsNWidgets(2));
+      expect(find.text('Sketch Pencil'), findsNWidgets(2));
       expect(find.text('Pen Up'), findsOneWidget);
 
-      // Simulate stylus pen down with 80% pressure
+      // Simulate stylus pen down with 80% pressure (continuous Sketch Pencil)
       controller.handlePointerDown(
         const PointerDownEvent(
           kind: PointerDeviceKind.stylus,
@@ -175,7 +191,8 @@ void main() {
       );
       await tester.pump();
 
-      expect(fakeAudio.triggerCount, 1);
+      expect(fakeAudio.sketchCallCount, 1);
+      expect(fakeAudio.lastSketchActive, isTrue);
       expect(find.text('Pen Down'), findsOneWidget);
 
       // Navigate to Sound Library
@@ -184,9 +201,9 @@ void main() {
       expect(find.text('Water Drop'), findsAtLeastNWidgets(1));
 
       // Preview Water Drop
-      await tester.tap(find.byTooltip('Preview').at(1));
+      await tester.tap(find.byTooltip('Preview').at(2));
       await tester.pump();
-      expect(fakeAudio.triggerCount, 2);
+      expect(fakeAudio.triggerCount, 1);
 
       // Navigate to Settings
       await tester.tap(find.text('Settings'));

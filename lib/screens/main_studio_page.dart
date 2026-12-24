@@ -19,6 +19,7 @@ class MainStudioPage extends StatelessWidget {
       onPointerDown: controller.handlePointerDown,
       onPointerMove: controller.handlePointerMove,
       onPointerUp: controller.handlePointerUp,
+      onPointerCancel: controller.handlePointerCancel,
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(

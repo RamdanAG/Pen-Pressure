@@ -36,6 +36,10 @@ PP_API int32_t pp_audio_load_pcm(int32_t slot_id, const float* samples,
 PP_API void pp_audio_trigger(int32_t slot_id, float gain,
                              float pitch_semitones, int32_t variation_mode);
 
+// Updates the continuous looping sketch/brush voice (active=1/0, gain, pitch).
+PP_API void pp_audio_set_sketch(int32_t slot_id, int32_t active, float gain,
+                                float pitch_semitones);
+
 // Sets master volume (0.0..1.0).
 PP_API void pp_audio_set_master_volume(float volume);
 

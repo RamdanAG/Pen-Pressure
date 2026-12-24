@@ -33,6 +33,7 @@ class StudioController extends ChangeNotifier {
   ];
 
   bool _initialized = false;
+  bool _disposed = false;
   bool _isPenDown = false;
   double _rawPressure = 0.0;
   double _normalizedPressure = 0.0;
@@ -41,6 +42,7 @@ class StudioController extends ChangeNotifier {
   bool _stylusDetected = false;
   List<double> _waveform = List<double>.filled(64, 0.0);
 
+  DateTime _lastMoveTime = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastMoveTrigger = DateTime.fromMillisecondsSinceEpoch(0);
   double _lastTriggerPressure = 0.0;
   Timer? _waveformTimer;
@@ -63,19 +65,29 @@ class StudioController extends ChangeNotifier {
         orElse: () => _sounds.first,
       );
 
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
   Future<void> initialize({
     bool inMemoryDb = false,
     bool enableWaveformTimer = true,
   }) async {
     if (_initialized) return;
-    await _db.open(inMemory: inMemoryDb);
-    _settings = await _db.loadSettings();
+    try {
+      await _db.open(inMemory: inMemoryDb);
+      _settings = await _db.loadSettings();
 
-    final custom = await _db.loadCustomSounds();
-    _sounds
-      ..clear()
-      ..addAll(kBuiltInSounds)
-      ..addAll(custom);
+      final custom = await _db.loadCustomSounds();
+      _sounds
+        ..clear()
+        ..addAll(kBuiltInSounds)
+        ..addAll(custom);
+    } catch (e) {
+      debugPrint('SettingsDb init failed, using defaults: $e');
+    }
 
     await _audio.init(deviceIndex: _settings.audioOutputDevice);
     _audio.setMasterVolume(_settings.masterVolume);
@@ -97,22 +109,36 @@ class StudioController extends ChangeNotifier {
     }
 
     _initialized = true;
-    notifyListeners();
+    _safeNotify();
   }
 
   void _refreshWaveform() {
+    if (_disposed) return;
+
+    // Fade out continuous sketch when pen stops moving for >90ms
+    if (_isPenDown && selectedSound.isContinuous) {
+      final sinceMove = DateTime.now().difference(_lastMoveTime).inMilliseconds;
+      if (sinceMove > 90) {
+        _audio.setSketch(
+          slotId: selectedSound.slotId,
+          active: false,
+          gain: 0.0,
+          pitchSemitones: _settings.pitch,
+        );
+      }
+    }
+
     if (_audio.isNativeAvailable) {
       _waveform = _audio.readWaveform(64);
-      notifyListeners();
+      _safeNotify();
     } else if (_isPenDown) {
-      // Visual-only fallback waveform when native DLL is not loaded.
       final amp = _normalizedPressure.clamp(0.05, 1.0);
       final phase = DateTime.now().millisecondsSinceEpoch / 60.0;
       _waveform = List<double>.generate(
         64,
         (i) => math.sin(phase + i * 0.35) * amp * 0.7,
       );
-      notifyListeners();
+      _safeNotify();
     }
   }
 
@@ -120,8 +146,24 @@ class StudioController extends ChangeNotifier {
   void handlePointerDown(PointerDownEvent event) {
     final p = _extractPressure(event.kind, event.pressure, event.pressureMax);
     _isPenDown = true;
+    _lastMoveTime = DateTime.now();
     _updateDeviceStatus(event.kind);
-    _applyPressure(p, forceTrigger: true);
+
+    if (selectedSound.isContinuous) {
+      final params = _mapper.map(p, _settings);
+      _rawPressure = p;
+      _normalizedPressure = params.normalizedPressure;
+      _tierLabel = params.tierLabel;
+      _audio.setSketch(
+        slotId: selectedSound.slotId,
+        active: true,
+        gain: params.gain * 0.65,
+        pitchSemitones: params.pitchSemitones,
+      );
+      _safeNotify();
+    } else {
+      _applyPressure(p, forceTrigger: true);
+    }
   }
 
   /// Handles Pen / Pointer Movement from Flutter Listener.
@@ -129,26 +171,55 @@ class StudioController extends ChangeNotifier {
     if (!_isPenDown) return;
     final p = _extractPressure(event.kind, event.pressure, event.pressureMax);
     _updateDeviceStatus(event.kind);
+    _lastMoveTime = DateTime.now();
+
+    if (selectedSound.isContinuous) {
+      final params = _mapper.map(p, _settings);
+      _rawPressure = p;
+      _normalizedPressure = params.normalizedPressure;
+      _tierLabel = params.tierLabel;
+
+      // Scale sketch texture by stroke speed + pen pressure
+      final speedFactor = (event.delta.distance / 8.0).clamp(0.25, 1.35);
+      _audio.setSketch(
+        slotId: selectedSound.slotId,
+        active: true,
+        gain: (params.gain * speedFactor).clamp(0.05, 1.4),
+        pitchSemitones: params.pitchSemitones + (speedFactor - 0.7) * 2.5,
+      );
+      _safeNotify();
+      return;
+    }
 
     final now = DateTime.now();
     final elapsedMs = now.difference(_lastMoveTrigger).inMilliseconds;
     final delta = (p - _lastTriggerPressure).abs();
 
-    // Trigger new sound pulse when pressure changes significantly or at steady rate.
-    final shouldPulse = delta >= 0.14 || (elapsedMs >= 95 && p > 0.08);
+    final shouldPulse = delta >= 0.16 || (elapsedMs >= 110 && p > 0.12);
     _applyPressure(p, forceTrigger: shouldPulse);
   }
 
   /// Handles Pen / Pointer Up from Flutter Listener.
-  void handlePointerUp(PointerUpEvent event) {
+  void handlePointerUp(PointerUpEvent event) => _endStroke();
+
+  /// Handles Pointer Cancel when focus leaves the window.
+  void handlePointerCancel(PointerCancelEvent event) => _endStroke();
+
+  void _endStroke() {
     _isPenDown = false;
     _rawPressure = 0.0;
     _normalizedPressure = 0.0;
     _tierLabel = 'Pen Up';
+    _audio.setSketch(
+      slotId: selectedSound.slotId,
+      active: false,
+      gain: 0.0,
+      pitchSemitones: _settings.pitch,
+    );
     if (!_audio.isNativeAvailable) {
       _waveform = List<double>.filled(64, 0.0);
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   double _extractPressure(
@@ -161,7 +232,6 @@ class StudioController extends ChangeNotifier {
       final maxP = pressureMax > 0 ? pressureMax : 1.0;
       return (pressure / maxP).clamp(0.0, 1.0);
     }
-    // Mouse/touch fallback for testing without a tablet attached.
     return pressure > 0 ? pressure.clamp(0.0, 1.0) : 0.65;
   }
 
@@ -191,7 +261,7 @@ class StudioController extends ChangeNotifier {
         variationMode: params.variationMode,
       );
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   /// Plays a sample of any sound in the library.
@@ -206,6 +276,12 @@ class StudioController extends ChangeNotifier {
   }
 
   Future<void> selectSound(String soundId) async {
+    _audio.setSketch(
+      slotId: selectedSound.slotId,
+      active: false,
+      gain: 0.0,
+      pitchSemitones: _settings.pitch,
+    );
     await updateSettings(_settings.copyWith(selectedSoundId: soundId));
   }
 
@@ -216,8 +292,12 @@ class StudioController extends ChangeNotifier {
     if (deviceChanged) {
       _audio.setOutputDevice(_settings.audioOutputDevice);
     }
-    notifyListeners();
-    await _db.saveSettings(_settings);
+    _safeNotify();
+    try {
+      await _db.saveSettings(_settings);
+    } catch (e) {
+      debugPrint('Failed saving settings: $e');
+    }
   }
 
   Future<void> resetCalibration() async {
@@ -251,8 +331,8 @@ class StudioController extends ChangeNotifier {
     );
     await file.copy(destPath);
 
-    final nextSlot = (_sounds.map((s) => s.slotId).fold<int>(8, math.max) + 1)
-        .clamp(9, 63);
+    final nextSlot = (_sounds.map((s) => s.slotId).fold<int>(9, math.max) + 1)
+        .clamp(10, 63);
     final item = SoundItem(
       id: 'custom_${DateTime.now().millisecondsSinceEpoch}',
       name: p.basenameWithoutExtension(sourcePath),
@@ -266,7 +346,7 @@ class StudioController extends ChangeNotifier {
     await _db.insertCustomSound(item);
     _sounds.add(item);
     await selectSound(item.id);
-    notifyListeners();
+    _safeNotify();
     return item;
   }
 
@@ -276,12 +356,13 @@ class StudioController extends ChangeNotifier {
     if (_settings.selectedSoundId == id) {
       await selectSound(kBuiltInSounds.first.id);
     } else {
-      notifyListeners();
+      _safeNotify();
     }
   }
 
   @override
   void dispose() {
+    _disposed = true;
     _waveformTimer?.cancel();
     _audio.shutdown();
     _db.close();
