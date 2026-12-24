@@ -1,4 +1,3 @@
-#define PRESSURE_AUDIO_EXPORTS
 #include "pressure_audio_engine.h"
 
 #ifndef NOMINMAX
